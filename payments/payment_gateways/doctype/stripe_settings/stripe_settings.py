@@ -9,6 +9,9 @@ from frappe import _
 from frappe.integrations.utils import create_request_log, make_get_request
 from frappe.model.document import Document
 from frappe.utils import call_hook_method, cint, flt, get_url
+from datetime import timedelta, datetime
+import pytz
+from frappe.utils import get_datetime, now_datetime
 
 from payments.utils import create_payment_gateway
 
@@ -220,20 +223,216 @@ class StripeSettings(Document):
 		import stripe
 
 		try:
-			charge = stripe.Charge.create(
-				amount=cint(flt(self.data.amount) * 100),
-				currency=self.data.currency,
-				source=self.data.stripe_token_id,
-				description=self.data.description,
-				receipt_email=self.data.payer_email,
-			)
+			# Reject a stale/expired payment link before creating any real Stripe charge.
+			# self.data.reference_doctype/reference_docname are always "Payment Request"/
+			# <name> (stripe_checkout.py's page context always includes both, sent back
+			# verbatim by stripe_checkout.js) - the Booking/AS-Booking branches below
+			# already re-check this themselves, but the generic (package/one-time) branch
+			# had no such check at all, so a payment link past its expiration window
+			# (sns_fca cancels the Payment Request ~10 minutes after creation) could still
+			# charge a card with nothing on the Frappe side to show for it.
+			if self.data.get("reference_doctype") == "Payment Request" and self.data.get("reference_docname"):
+				pr_status = frappe.db.get_value("Payment Request", self.data.reference_docname, "status")
+				if pr_status in ("Paid", "Cancelled"):
+					frappe.log_error("Payment Link Expired", f"Payment Link Expired {self.data.reference_docname}")
+					return self.finalize_request()
 
-			if charge.captured is True:
-				self.integration_request.db_set("status", "Completed", update_modified=False)
-				self.flags.status_changed_to = "Completed"
+			booking = None
+			if self.data.description.startswith("Payment Request for "):
+				sales_invoice_id = self.data.description.replace("Payment Request for ", "")
+				booking = frappe.db.get_value("Booking", {"sales_invoice_id":sales_invoice_id},"name")
+				as_booking = frappe.db.get_value("AS-Booking", {"sales_invoice_id":sales_invoice_id},"name")
+				
+			if booking:
+				booking_doc = frappe.get_doc("Booking", booking)
+				pr = frappe.get_doc("Payment Request", booking_doc.payment_request_id)
+				if pr.status not in ["Paid", "Cancelled"]:
 
+					booking_start = get_datetime(booking_doc.from_datetime)
+					utc_now = datetime.now(pytz.utc)
+					# frappe.log_error("utc_now",utc_now)
+					la_time = utc_now.astimezone(pytz.timezone("America/Los_Angeles"))
+					# frappe.log_error("la_time",la_time)
+					current_time_la_naive = la_time.replace(tzinfo=None)
+					# frappe.log_error("current_time_la_naive",current_time_la_naive)
+					current_time = get_datetime(current_time_la_naive)
+					# frappe.log_error("current_time",current_time)
+					# frappe.log_error("booking_start",booking_start)
+
+					# Check if difference is greater than 24 hours
+					settings = frappe.get_doc("Booking Cancellation Settings","Booking Cancellation Settings")
+					cutoff_hours = settings.hours_before_full_refund
+					if settings.is_active and booking_start - current_time > timedelta(hours=cutoff_hours):
+						payment_method = stripe.PaymentMethod.create(
+							type="card",
+							card={"token": self.data.stripe_token_id}
+						)
+
+						payer_email = self.data.payer_email
+						customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+						payer_name = customer_list[0].name
+						existing_customers = stripe.Customer.list(email=payer_email, limit=1)
+						if existing_customers.data:
+							customer = existing_customers.data[0]
+						else:
+							customer = stripe.Customer.create(
+								name=payer_name,
+								email=payer_email
+							)
+
+						intent = stripe.PaymentIntent.create(
+							amount=cint(flt(self.data.amount) * 100),
+							metadata={
+								"customer_id": customer.id
+							},
+							currency=self.data.currency,
+							payment_method=payment_method.id,
+							receipt_email=self.data.payer_email,
+							capture_method="manual",
+							confirm=True,
+							automatic_payment_methods={
+								"enabled": True,
+								"allow_redirects": "never"
+							}
+						)
+
+						if intent.id:
+							frappe.log_error("payment_intent_id",intent.id)
+							booking_doc.payment_intent_id = intent.id
+							booking_doc.status = "Confirmed"
+							booking_doc.payment_status = "Hold"
+							booking_doc.save(ignore_permissions=True)
+							if booking_doc.coupon_code:
+								frappe.get_doc({
+									"doctype": "SS-Coupon Usage Log",
+									"coupon_code": booking_doc.coupon_code,
+									"user": booking_doc.created_by,
+									"customer":booking_doc.customer,
+								}).insert(ignore_permissions=True)
+							if booking_doc.ss_package:
+								ss_packageDoc = frappe.get_doc("SS-Package",booking_doc.ss_package)
+								ss_packageDoc.available_minutes =ss_packageDoc.available_minutes - booking_doc.package_free_minutes_used
+								ss_packageDoc.save(ignore_permissions=True)
+							
+							userWallet = frappe.db.get_value("User Wallet", {"customer":booking_doc.customer})
+							if userWallet:
+								userWalletDoc = frappe.get_doc("User Wallet",userWallet)
+								userWalletDoc.credit = userWalletDoc.credit - booking_doc.booking_credit_used
+								userWalletDoc.save(ignore_permissions=True)
+							
+							for slot in booking_doc.booked_slot:
+								slot_doc = frappe.get_doc("Time Slot", slot.time_slot)
+								slot_doc.status = "Booked"
+								slot_doc.save(ignore_permissions=True)
+							self.integration_request.db_set("status", "Completed", update_modified=False)
+							self.flags.status_changed_to = "Completed"
+
+							# frappe.log_error("booking_start - current_time",booking_start - current_time)
+							# frappe.log_error("timedelta(hours=24)",timedelta(hours=24))
+							# frappe.log_error("booking_start - current_time > timedelta(hours=24)",f"{booking_start - current_time > timedelta(hours=24)}")
+						else:
+							frappe.log_error(charge.failure_message, "Stripe Payment not completed")
+					else:
+						payer_email = self.data.payer_email
+						customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+						payer_name = customer_list[0].name
+						existing_customers = stripe.Customer.list(email=payer_email, limit=1)
+						if existing_customers.data:
+							customer = existing_customers.data[0]
+						else:
+							customer = stripe.Customer.create(
+								name=payer_name,
+								email=payer_email
+							)
+						charge = stripe.Charge.create(
+							amount=cint(flt(self.data.amount) * 100),
+							currency=self.data.currency,
+							source=self.data.stripe_token_id,
+							description=self.data.description,
+							receipt_email=self.data.payer_email,
+							metadata={
+								"customer_id": customer.id
+							}
+						)
+
+						if charge.captured == True:
+							self.integration_request.db_set("status", "Completed", update_modified=False)
+							self.flags.status_changed_to = "Completed"
+						else:
+							frappe.log_error(charge.failure_message, "Stripe Payment not completed")
+
+						# frappe.log_error("booking_start - current_time",booking_start - current_time)
+						# frappe.log_error("timedelta(hours=24)",timedelta(hours=24))
+						# frappe.log_error("booking_start - current_time > timedelta(hours=24)",f"{booking_start - current_time > timedelta(hours=24)}")
+				else:
+					self.integration_request.db_set("status", "Failed", update_modified=False)
+					self.flags.status_changed_to = "Failed"
+					frappe.log_error("Payment Link Expired", f"Payment Link Expired {pr.name}")
+			
+			elif as_booking:
+				booking_doc = frappe.get_doc("AS-Booking", as_booking)
+				pr = frappe.get_doc("Payment Request", booking_doc.payment_request_id)
+				if pr.status not in ["Paid", "Cancelled"]:
+					payer_email = self.data.payer_email
+					customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+					payer_name = customer_list[0].name
+					existing_customers = stripe.Customer.list(email=payer_email, limit=1)
+					if existing_customers.data:
+						customer = existing_customers.data[0]
+					else:
+						customer = stripe.Customer.create(
+							name=payer_name,
+							email=payer_email
+						)
+					charge = stripe.Charge.create(
+						amount=cint(flt(self.data.amount) * 100),
+						currency=self.data.currency,
+						source=self.data.stripe_token_id,
+						description=self.data.description,
+						receipt_email=self.data.payer_email,
+						metadata={
+							"customer_id": customer.id
+						}
+					)
+
+					if charge.captured == True:
+						self.integration_request.db_set("status", "Completed", update_modified=False)
+						self.flags.status_changed_to = "Completed"
+					else:
+						frappe.log_error(charge.failure_message, "Stripe Payment not completed")
+				else:
+					self.integration_request.db_set("status", "Failed", update_modified=False)
+					self.flags.status_changed_to = "Failed"
+					frappe.log_error("Payment Link Expired", f"Payment Link Expired {pr.name}")	
 			else:
-				frappe.log_error(charge.failure_message, "Stripe Payment not completed")
+				payer_email = self.data.payer_email
+				customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+				payer_name = customer_list[0].name
+				existing_customers = stripe.Customer.list(email=payer_email, limit=1)
+				if existing_customers.data:
+					customer = existing_customers.data[0]
+				else:
+					customer = stripe.Customer.create(
+						name=payer_name,
+						email=payer_email
+					)
+				charge = stripe.Charge.create(
+					amount=cint(flt(self.data.amount) * 100),
+					currency=self.data.currency,
+					source=self.data.stripe_token_id,
+					description=self.data.description,
+					receipt_email=self.data.payer_email,
+					metadata={
+						"customer_id": customer.id
+					}
+				)
+
+				if charge.captured == True:
+					self.integration_request.db_set("status", "Completed", update_modified=False)
+					self.flags.status_changed_to = "Completed"
+
+				else:
+					frappe.log_error(charge.failure_message, "Stripe Payment not completed")
 
 		except Exception:
 			frappe.log_error(frappe.get_traceback())
@@ -263,6 +462,8 @@ class StripeSettings(Document):
 			if self.redirect_url:
 				redirect_url = self.redirect_url
 				redirect_to = None
+		elif self.flags.status_changed_to == "Failed":
+			frappe.throw("Payment Link Expired")
 		else:
 			redirect_url = "payment-failed"
 
@@ -274,7 +475,7 @@ class StripeSettings(Document):
 				{"redirect_message": redirect_message}
 			)
 
-		return {"redirect_to": redirect_url, "status": status}
+		return {"redirect_to": redirect_url, "status": status,"purchase_type":"Box Pack"}
 
 
 def get_gateway_controller(doctype, docname, payment_gateway=None):
