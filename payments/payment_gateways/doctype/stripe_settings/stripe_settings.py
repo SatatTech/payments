@@ -269,7 +269,7 @@ class StripeSettings(Document):
 						)
 
 						payer_email = self.data.payer_email
-						customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+						customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, order_by="modified desc", limit=1)
 						payer_name = customer_list[0].name
 						existing_customers = stripe.Customer.list(email=payer_email, limit=1)
 						if existing_customers.data:
@@ -334,7 +334,7 @@ class StripeSettings(Document):
 							frappe.log_error(charge.failure_message, "Stripe Payment not completed")
 					else:
 						payer_email = self.data.payer_email
-						customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+						customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, order_by="modified desc", limit=1)
 						payer_name = customer_list[0].name
 						existing_customers = stripe.Customer.list(email=payer_email, limit=1)
 						if existing_customers.data:
@@ -374,7 +374,7 @@ class StripeSettings(Document):
 				pr = frappe.get_doc("Payment Request", booking_doc.payment_request_id)
 				if pr.status not in ["Paid", "Cancelled"]:
 					payer_email = self.data.payer_email
-					customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+					customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, order_by="modified desc", limit=1)
 					payer_name = customer_list[0].name
 					existing_customers = stripe.Customer.list(email=payer_email, limit=1)
 					if existing_customers.data:
@@ -406,7 +406,7 @@ class StripeSettings(Document):
 					frappe.log_error("Payment Link Expired", f"Payment Link Expired {pr.name}")	
 			else:
 				payer_email = self.data.payer_email
-				customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, limit=1)
+				customer_list = frappe.get_all("Customer", filters={"email_id": payer_email}, order_by="modified desc", limit=1)
 				payer_name = customer_list[0].name
 				existing_customers = stripe.Customer.list(email=payer_email, limit=1)
 				if existing_customers.data:
