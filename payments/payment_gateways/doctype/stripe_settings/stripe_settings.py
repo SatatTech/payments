@@ -238,6 +238,7 @@ class StripeSettings(Document):
 					return self.finalize_request()
 
 			booking = None
+			as_booking = None  # set only for "Payment Request for ..."; reinstatement fees use another description
 			if self.data.description.startswith("Payment Request for "):
 				sales_invoice_id = self.data.description.replace("Payment Request for ", "")
 				booking = frappe.db.get_value("Booking", {"sales_invoice_id":sales_invoice_id},"name")
