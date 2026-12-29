@@ -31,3 +31,5 @@ All general utils are stored in [utils](payments/utils) directory. The utils are
 
 ## License
 MIT ([license.txt](license.txt))
+
+<!-- Sixers & Stumps fork, maintained at https://github.com/SatatTech/payments (moved from CHECKTRACK/payments on 29-12-2026). -->
