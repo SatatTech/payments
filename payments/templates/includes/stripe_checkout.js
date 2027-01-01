@@ -45,6 +45,16 @@ function setOutcome(result) {
 			callback: function(r) {
 				if (r.message.status == "Completed") {
 					$('#submit').hide()
+					frappe.msgprint({
+						title: __('🎉 Payment Successful'),
+						message: `
+							<div style="text-align:center; font-size:16px; padding:2px;">
+								<p><strong>Your request has been successfully completed.</strong></p>
+								<p>Thank you for choosing us — we look forward to seeing you soon!</p>
+							</div>
+						`,
+						indicator: 'green'
+					});
 					$('.success').show()
 					setTimeout(function() {
 						window.location.href = r.message.redirect_to
